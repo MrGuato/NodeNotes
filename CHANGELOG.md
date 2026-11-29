@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.1
+
+- Sharing: when the store of friends' nodes is full (3000), the node
+  received longest ago makes room. Before, every new share was ignored
+  until `/nn friends clear`.
+- Sharing: sends the game throttles or blocks (for example inside an
+  instance) are tried again a little later, on just the channels that
+  missed them. Other failures, such as a trial account that cannot send
+  addon messages, are reported once instead of failing silently.
+
 ## 0.4.0
 
 - Rares. Targeting, hovering or seeing the nameplate of a rare records where

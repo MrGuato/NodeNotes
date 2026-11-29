@@ -85,10 +85,18 @@ function UnitName(u) if u == "player" then return "Me" end return units[u] and u
 
 -- addon messages
 local sent = {}
+local sendResult
 local group, raid, guild, combat = false, false, false, false
 C_ChatInfo = {
   RegisterAddonMessagePrefix = function() return true end,
-  SendAddonMessage = function(p, m, ch) sent[#sent + 1] = { p = p, m = m, ch = ch } end,
+  -- sendResult nil is an older client that returns nothing; a number is an
+  -- Enum.SendAddonMessageResult; a function picks one per channel.
+  SendAddonMessage = function(p, m, ch)
+    local r = sendResult
+    if type(r) == "function" then r = r(ch) end
+    if r == nil or r == 0 then sent[#sent + 1] = { p = p, m = m, ch = ch } end
+    return r
+  end,
 }
 function IsInGroup() return group end
 function IsInRaid() return raid end
@@ -426,6 +434,56 @@ slash("friends off"); assert(ns.Map.PinCount() == #list)
 hear(ns.Share.Encode(224, { x = 0.95, y = 0.95, kind = "chest", count = 1, last = wall, name = "Box" }, wall), "PARTY", "Mira")
 assert(#db.friends[224] == 2); slash("friends on"); assert(ns.Map.PinCount() == #list + 1)
 slash("friends clear"); assert(next(db.friends) == nil and ns.Map.PinCount() == #list)
+
+-- 12h. sends that do not go through: throttled or blocked sends wait and try
+-- again on just the channels that missed them, other failures say why once
+Enum = Enum or {}
+Enum.SendAddonMessageResult = { Success = 0, AddonMessageThrottle = 3, ChannelThrottle = 8, GeneralError = 9,
+  NotInGuild = 10, AddOnMessageLockdown = 11 }
+local R = ns.Share.Result
+assert(R(true, nil) == "sent" and R(true, true) == "sent" and R(true, 0) == "sent")
+assert(R(true, 3) == "retry" and R(true, 8) == "retry" and select(3, R(true, 11)) == true and select(3, R(true, 3)) == nil)
+assert(R(true, 9) == "failed" and select(2, R(true, 9)) == "GeneralError" and R(false, "boom") == "failed")
+local function ticks(k) for _ = 1, k do tick() end end
+local function warnings()
+  local c = 0
+  for _, l in ipairs(out) do if l:find("could not share", 1, true) then c = c + 1 end end
+  return c
+end
+slash("share both"); group, guild = true, true
+ticks(12)
+local s0 = #sent
+sendResult = function(ch) if ch == "GUILD" then return 11 end return 0 end
+ns.SetNote(n, "held"); ticks(6)
+assert(#sent == s0 + 1 and sent[#sent].ch == "PARTY" and ns.Share.Pending() == 1, "party gets it, guild waits")
+ticks(12); assert(#sent == s0 + 1 and ns.Share.Pending() == 1, "still blocked, party not sent twice")
+sendResult = nil; ticks(12)
+assert(#sent == s0 + 2 and sent[#sent].ch == "GUILD" and sent[#sent].m:find("held", 1, true) and ns.Share.Pending() == 0)
+assert(warnings() == 0, "being blocked or throttled is not worth a warning")
+sendResult = function(ch) if ch == "GUILD" then return 10 end return 0 end
+ns.SetNote(n, "nope"); ticks(6)
+assert(ns.Share.Pending() == 0 and warnings() == 1 and out[#out]:find("guild (NotInGuild)", 1, true))
+ns.SetNote(n, "nope again"); ticks(6); assert(warnings() == 1, "warns once")
+-- throttled every time: gives up on the node after a few tries
+sendResult = 3; ns.SetNote(n, "busy"); ticks(100); assert(ns.Share.Pending() == 0)
+sendResult = nil; slash("share off"); group, guild = false, false
+
+-- 12i. a full friend store makes room by dropping the node received longest ago
+db.friends = { [900] = {} }
+for i = 1, 3000 do
+  db.friends[900][i] = { kind = "herb", x = (i % 100) / 100, y = math.floor(i / 100) / 100, got = wall - 10000 + i,
+    count = 1, name = "Old " .. i }
+end
+db.friends[900][1].got = nil   -- from before receive times were kept: goes first
+hear(ns.Share.Encode(224, { x = 0.5, y = 0.5, kind = "ore", count = 1, last = wall, name = "Fresh Vein" }, wall), "GUILD", "Kev")
+assert(db.friends[224] and db.friends[224][1].name == "Fresh Vein" and db.friends[224][1].got == wall, "a full store took nothing")
+assert(#db.friends[900] == 2999 and db.friends[900][1].name == "Old 2")
+hear(ns.Share.Encode(224, { x = 0.1, y = 0.9, kind = "ore", count = 1, last = wall, name = "Second" }, wall), "GUILD", "Kev")
+assert(#db.friends[224] == 2 and #db.friends[900] == 2998 and db.friends[900][1].name == "Old 3")
+-- an update to a node already kept never drops anything
+hear(ns.Share.Encode(224, { x = 0.5, y = 0.5, kind = "ore", count = 2, last = wall, name = "Fresh Vein" }, wall), "GUILD", "Kev")
+assert(#db.friends[224] == 2 and #db.friends[900] == 2998 and db.friends[224][1].count == 2)
+slash("friends clear")
 
 -- 13. a reload keeps the data, bumps the session counter, and renames 0.3.0 chests
 local legacy = { x = 0.1, y = 0.1, kind = "other", count = 1, totals = {}, note = "" }
