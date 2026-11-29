@@ -15,6 +15,13 @@ or guild is optional and off until you turn it on.
 
 ![In-game screenshot, animated: hovering a pin and writing its note](docs/map-note.gif)
 
+### In game on WoW: Forever 1.60.1
+
+| | |
+|---|---|
+| ![Pins in Redridge Mountains, with a chest's tooltip](docs/curseforge/3-pins-closeup.png) | ![The note window on a chest, with the note you wrote](docs/curseforge/2-note-window.png) |
+| Hover a pin for what it gave you and when. | Click one to write yourself a note. |
+
 ## What it records and shows
 
 - **Automatic node log.** Gather a herb, mine a vein, catch a fish or open a
