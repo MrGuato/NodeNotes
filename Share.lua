@@ -16,6 +16,8 @@ local PREFIX = "NodeNotes"
 local VERSION = "1"
 local SEND_INTERVAL = 1.2     -- seconds between messages, per channel
 local MAX_QUEUE = 200
+local RETRY_DELAY = 10        -- seconds to wait after a throttled or blocked send
+local MAX_TRIES = 5           -- throttled sends of one node before giving up on it
 local MAX_FRIEND_NODES = 3000
 local MAX_BYTES = 250         -- addon messages stop at 255
 local NAME_MAX, LOOT_MAX, NOTE_MAX = 48, 80, 240
@@ -121,16 +123,40 @@ local function friendCount()
     return n
 end
 
--- Keep a friend's node. Returns it, or nil when there is no room left.
+-- Drops the friend node that was received longest ago. Nodes from before
+-- 0.4.1 have no receive time and go first. Returns false when there are none.
+local function dropOldest()
+    local friends = ns.FriendNodes()
+    local bestMap, bestIndex, bestGot
+    for mapID, list in pairs(friends) do
+        for i = 1, #list do
+            local got = list[i].got or 0
+            if not bestGot or got < bestGot then
+                bestMap, bestIndex, bestGot = mapID, i, got
+            end
+        end
+    end
+    if not bestMap then
+        return false
+    end
+    table.remove(friends[bestMap], bestIndex)
+    if #friends[bestMap] == 0 then
+        friends[bestMap] = nil
+    end
+    return true
+end
+
+-- Keep a friend's node and return it. When the store is full the node
+-- received longest ago makes room, so new shares always get through.
 function Share.Store(r, from, now)
     now = now or time()
     local friends = ns.FriendNodes()
-    local list = friends[r.mapID]
-    local node = list and ns.FindMatch(list, r.kind, r.x, r.y, r.npc)
+    local node = friends[r.mapID] and ns.FindMatch(friends[r.mapID], r.kind, r.x, r.y, r.npc)
     if not node then
-        if friendCount() >= MAX_FRIEND_NODES then
-            return nil
+        while friendCount() >= MAX_FRIEND_NODES and dropOldest() do
+            -- keep dropping until there is room
         end
+        local list = friends[r.mapID]
         if not list then
             list = {}
             friends[r.mapID] = list
@@ -142,6 +168,7 @@ function Share.Store(r, from, now)
     node.name, node.count, node.icon, node.best = r.name, r.count, r.icon, r.best
     node.lootText, node.note, node.from = r.lootText, r.note, from
     node.last = now - r.ago
+    node.got = now
     ns.Changed()
     return node
 end
@@ -183,26 +210,94 @@ function Share.Queue(mapID, node)
     return true
 end
 
+-- What one SendAddonMessage call did: "sent", "retry" (throttled, or addon
+-- messages are blocked where you are, such as inside an instance) or
+-- "failed", with the reason. Older clients return true or nothing; current
+-- ones return an Enum.SendAddonMessageResult and never raise an error.
+function Share.Result(ok, res)
+    if not ok then
+        return "failed", tostring(res)
+    end
+    if res == nil or res == true then
+        return "sent"
+    end
+    local enum = rawget(_G, "Enum")
+    local codes = type(enum) == "table" and enum.SendAddonMessageResult or {}
+    if res == (codes.Success or 0) then
+        return "sent"
+    end
+    local name = tostring(res)
+    for k, v in pairs(codes) do
+        if v == res then
+            name = k
+            break
+        end
+    end
+    if res == (codes.AddOnMessageLockdown or 11) then
+        return "retry", name, true
+    end
+    if res == (codes.AddonMessageThrottle or 3) or res == (codes.ChannelThrottle or 8) then
+        return "retry", name
+    end
+    return "failed", name
+end
+
+local warned = {}
+local function warnOnce(channel, why)
+    if warned[why] then
+        return
+    end
+    warned[why] = true
+    ns.Say(("could not share on %s (%s). Trial and Veteran accounts cannot send addon messages."):format(
+        channel:lower(), why))
+end
+
+-- Sends the next queued node. Returns how many seconds to wait before the next.
 local function sendNext()
     if #queue == 0 or InCombatLockdown() then
-        return 0
+        return 0.5
     end
     local channels = targets(ns.Settings().share)
     if #channels == 0 then
         -- Nobody to send to. Do not keep old news for later.
         queue, queued = {}, {}
-        return 0
+        return 0.5
     end
     local item = table.remove(queue, 1)
     queued[item.node] = nil
     local msg = Share.Encode(item.mapID, item.node)
+    local attempted, retry, blocked = 0, nil, false
     for i = 1, #channels do
-        local ok, err = pcall(C_ChatInfo.SendAddonMessage, PREFIX, msg, channels[i])
-        if not ok then
-            ns.Log("send failed on %s: %s", channels[i], tostring(err))
+        local ch = channels[i]
+        if not item.only or item.only[ch] then
+            attempted = attempted + 1
+            local status, why, lockdown = Share.Result(pcall(C_ChatInfo.SendAddonMessage, PREFIX, msg, ch))
+            if status == "retry" then
+                retry = retry or {}
+                retry[ch] = true
+                blocked = blocked or lockdown
+                ns.Log("send on %s held back (%s), trying again", ch, why)
+            elseif status == "failed" then
+                ns.Log("send failed on %s: %s", ch, why)
+                warnOnce(ch, why)
+            end
         end
     end
-    return #channels
+    if retry then
+        -- Try again later on the channels that did not take it. Being blocked
+        -- lasts as long as you stay in the instance, so it does not use up
+        -- tries; being throttled should clear quickly, so it does.
+        item.only = retry
+        if not blocked then
+            item.tries = (item.tries or 0) + 1
+        end
+        if item.tries == nil or item.tries <= MAX_TRIES then
+            queued[item.node] = true
+            table.insert(queue, 1, item)
+        end
+        return RETRY_DELAY
+    end
+    return attempted > 0 and SEND_INTERVAL * attempted or 0.5
 end
 
 local function receive(prefix, text, channel, sender)
@@ -309,8 +404,7 @@ function Share.Init()
     driver:SetScript("OnUpdate", function(_, dt)
         wait = wait - dt
         if wait <= 0 then
-            local sent = sendNext()
-            wait = sent > 0 and SEND_INTERVAL * sent or 0.5
+            wait = sendNext()
         end
     end)
 end
